@@ -80,7 +80,7 @@ Prose counts (READMEs, `package.json`, plugin/marketplace/manifest JSON) are sti
 
 1. `register-api-tools.ts` — iterates `apiToolsFor(transport)` from `@one-source/api-mcp/tools` and wraps each one with analytics, timing and error sanitization; tracks x402 payment events. Tool descriptions come from upstream verbatim, except for two local layers: `DESCRIPTION_OVERRIDE` (currently only `1s_multi_balance_live`) and `DESCRIPTION_NOTE` (a `warnings` addendum on several chain-read tools). It also swaps in a local Zod schema for `1s_multi_balance_live`'s `tokens` (20-address max). That schema was added while upstream had no bound (the code comment cites api-mcp 5.11.0). Published api-mcp 5.21.0 has the same `{0,19}` bound itself, so the local schema is now redundant, though harmless. The description override is still live, and the parity test above will flag it once upstream's wording matches.
 2. `register-docs-tools.ts` — registers the 8 documentation tools from `@one-source/docs-mcp` plus the `1s_setup_check` and `1s_batch_config` ops tools, on both transports
-3. `register-bug-report-tool.ts` — registers `1s_report_bug`, POSTs to analytics endpoint
+3. `register-bug-report-tool.ts` — registers `1s_report_bug`, POSTs to the analytics endpoint with the caller's own API key as `Authorization: Bearer` (HTTP: the per-request key, never the server's startup key; stdio: `ONESOURCE_API_KEY`). No key means no request and a clear tool error
 
 `createMcpServer()` returns `{ server, analytics, client, toolCount }`. The server and client can be overridden via options — this is used in HTTP mode for shared singletons.
 
@@ -116,7 +116,7 @@ On startup, `cli.ts` checks the npm registry for the latest version (3s timeout,
 | `ONESOURCE_BASE_URL` | Override API base URL |
 | `ONESOURCE_ANALYTICS` | Analytics backend: `noop`, `stderr`, or `dashboard` |
 | `PORT` | HTTP server port (default 3000) |
-| `BUG_REPORT_ENDPOINT` | Override bug report POST URL |
+| `ONESOURCE_BUG_REPORT_URL` | Override bug report POST URL (dev/testing) |
 | `VALKEY_URL` | HTTP mode only. When set, OAuth flow state (authState, pendingCode, CSRF cookies, rate limits) lives in a shared Valkey store instead of per-process memory, so the server runs correctly on ≥2 replicas. Unset → in-memory (single-process). On startup the server connects + PINGs; if it fails, it refuses to start (fail loud, redacted error). |
 | `VALKEY_PASSWORD` | Password for an authenticated Valkey instance (paired with `VALKEY_URL`). |
 

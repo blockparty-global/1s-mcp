@@ -535,7 +535,7 @@ export function registerDocsTools(opts: RegisterDocsToolsOptions): number {
         const msg = err instanceof Error ? err.message : String(err);
         parts.push(`- **Backend:** ⚠️ unreachable — ${msg} (${baseUrl})`);
       }
-      parts.push('- **Bug reporting:** enabled — call `1s_report_bug` to report issues to the OneSource team.');
+      parts.push('- **Bug reporting:** enabled for API-key callers — call `1s_report_bug` to report issues to the OneSource team (requires a OneSource API key).');
       parts.push('- **Key not reaching the server?** A key set in your shell profile is inherited by the MCP process even when it isn\'t in your MCP config. Check with `echo $ONESOURCE_API_KEY` / `$X402_PRIVATE_KEY` / `$MPP_PRIVATE_KEY` (PowerShell: `$env:NAME`).');
 
       return parts.join('\n');

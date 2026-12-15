@@ -672,6 +672,8 @@ if (args.includes('--http')) {
       x402Address,
       instructions: requestInstructions,
       bugReportUrl,
+      // The caller's own key only: the server's startup key must not authenticate anonymous reporters.
+      bugReportApiKey: requestApiKey,
     });
     const httpTransport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
@@ -803,7 +805,7 @@ if (args.includes('--http')) {
   }
 
   const client = createClientFromEnv({ fetch: x402Fetch, apiKey });
-  const { server, analytics } = createMcpServer({ client, transport: 'stdio', authMethod, x402Address, instructions, bugReportUrl });
+  const { server, analytics } = createMcpServer({ client, transport: 'stdio', authMethod, x402Address, instructions, bugReportUrl, bugReportApiKey: apiKey });
   const stdioTransport = new StdioServerTransport();
   await server.connect(stdioTransport);
   console.error('[onesource] Server connected via stdio');
