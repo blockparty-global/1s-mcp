@@ -291,6 +291,17 @@ export const OPS_TOOL_NAMES = Object.freeze(['1s_setup_check', '1s_batch_config'
  */
 export const DOCS_TOOL_COUNT = DOCS_TOOL_NAMES.length + OPS_TOOL_NAMES.length;
 
+/**
+ * Tools registerDocsTools() registers for a transport. The operational tools
+ * are stdio-only: 1s_batch_config writes and deletes a config file shared by
+ * every caller of the process, and 1s_setup_check reports the server's own
+ * payment and wallet configuration. Over HTTP the process is multi-tenant and
+ * anonymous callers can reach it, so neither belongs there.
+ */
+export function docsToolCountFor(transport?: 'stdio' | 'http'): number {
+  return transport === 'http' ? DOCS_TOOL_NAMES.length : DOCS_TOOL_COUNT;
+}
+
 export interface RegisterDocsToolsOptions {
   server: McpServer;
   analytics: Analytics;
@@ -323,6 +334,10 @@ export function registerDocsTools(opts: RegisterDocsToolsOptions): number {
     );
     count++;
   }
+
+  // Operational tools: stdio only (see docsToolCountFor). The hosted HTTP
+  // server is anonymous and multi-tenant, so it must not expose them.
+  if (transport === 'http') return count;
 
   const authMethod = opts.authMethod;
   const x402Address = opts.x402Address;

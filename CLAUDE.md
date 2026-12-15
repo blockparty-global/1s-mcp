@@ -68,9 +68,9 @@ Shipping new upstream tools = bump `@one-source/api-mcp` to the version that has
 
 ### Tool counts
 
-**The server never hardcodes its tool count.** `expectedToolCount(transport)` in `create-server.ts` computes it from the same tables the registrars iterate (`apiToolsFor(transport)` + `DOCS_TOOL_COUNT` + 1 for `1s_report_bug`). `cli.ts` quotes it in the MCP instructions, and check 4 of `scripts/validate-mcp.mjs` asserts it equals what `createMcpServer()` actually registered. `DOCS_TOOL_COUNT` in `register-docs-tools.ts` is the 8 docs tools plus the 2 ops tools (`OPS_TOOL_NAMES`). A hardcoded count went stale at 38 while the server grew to 65, which is why this exists.
+**The server never hardcodes its tool count.** `expectedToolCount(transport)` in `create-server.ts` computes it from the same tables the registrars iterate (`apiToolsFor(transport)` + `DOCS_TOOL_COUNT` + 1 for `1s_report_bug`). `cli.ts` quotes it in the MCP instructions, and check 4 of `scripts/validate-mcp.mjs` asserts it equals what `createMcpServer()` actually registered. `docsToolCountFor(transport)` in `register-docs-tools.ts` is the 8 docs tools, plus the 2 ops tools (`OPS_TOOL_NAMES`) on stdio only. A hardcoded count went stale at 38 while the server grew to 65, which is why this exists.
 
-HTTP registers 2 fewer tools than stdio: `1s_payment_mode` and `1s_refund` (`STDIO_ONLY_API_TOOL_NAMES`) operate on a module-level payment singleton that can't be shared across tenants. So `GET /health` on the hosted server reports the HTTP count.
+HTTP registers 4 fewer tools than stdio. `1s_payment_mode` and `1s_refund` (`STDIO_ONLY_API_TOOL_NAMES`) operate on a module-level payment singleton that can't be shared across tenants. `1s_setup_check` and `1s_batch_config` (`OPS_TOOL_NAMES`) are stdio-only too: the hosted HTTP server is anonymous and multi-tenant, and `1s_batch_config` writes a config file shared by every caller. So `GET /health` on the hosted server reports the HTTP count.
 
 Prose counts (READMEs, `package.json`, plugin/marketplace/manifest JSON) are still written by hand, but each one is listed in `tool-count-sites.json` and checked by `src/tool-count-parity.test.ts`. `server.json`'s description must not contain a count at all (validator check 4).
 

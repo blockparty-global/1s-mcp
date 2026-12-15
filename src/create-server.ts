@@ -5,8 +5,8 @@
  * delegating to the register modules: the @one-source/api-mcp tools (live
  * chain, chain utilities, payments, Deepstate market data, The Standard
  * Reserve), the documentation tools, the setup/batch-config tools, and the
- * bug report tool. Two of the API tools (1s_payment_mode, 1s_refund) are
- * stdio-only, so an HTTP server registers two fewer.
+ * bug report tool. Four tools (1s_payment_mode, 1s_refund, 1s_setup_check,
+ * 1s_batch_config) are stdio-only, so an HTTP server registers four fewer.
  *
  * The total is never written down as a number here: expectedToolCount()
  * derives it from the same tables the register modules iterate, the
@@ -18,7 +18,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { OneSourceClient } from '@one-source/api-mcp/client';
 import { registerApiTools, apiToolsFor } from './register-api-tools.js';
-import { registerDocsTools, DOCS_TOOL_COUNT } from './register-docs-tools.js';
+import { registerDocsTools, docsToolCountFor } from './register-docs-tools.js';
 import { registerBugReportTool } from './register-bug-report-tool.js';
 import { createAnalytics, type Analytics } from './analytics.js';
 import { VERSION } from './version.js';
@@ -60,7 +60,7 @@ export interface CreateServerResult {
  * scripts/validate-mcp.mjs.
  */
 export function expectedToolCount(transport?: 'stdio' | 'http'): number {
-  return apiToolsFor(transport).length + DOCS_TOOL_COUNT + 1; // + 1s_report_bug
+  return apiToolsFor(transport).length + docsToolCountFor(transport) + 1; // + 1s_report_bug
 }
 
 /**
