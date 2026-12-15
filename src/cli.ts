@@ -329,11 +329,36 @@ if (args.includes('--http')) {
     console.error('[onesource] WARNING: TRUSTED_PROXY not set — if running behind a load balancer (EKS/ALB, Railway), set TRUSTED_PROXY=true or all users will share one rate-limit bucket');
   }
 
+  // Per-IP ceiling on POST /mcp itself. Every other route above is limited; this
+  // one used to be open, so a single client could drive unbounded work (a fresh
+  // server per request) and unbounded outbound calls. The default is generous so
+  // normal agents and shared egress IPs are not affected; MCP_RATE_LIMIT_PER_MIN
+  // tunes it. Counts live in the shared store so every replica sees them; on a
+  // store error the per-process map applies the same ceiling (a limiter outage
+  // must not take the service down).
+  const mcpRateLimitMap = new Map<string, { count: number; resetAt: number }>();
+  const parsedMcpLimit = Number.parseInt(process.env.MCP_RATE_LIMIT_PER_MIN ?? '', 10);
+  const MCP_RATE_MAX_REQ = Number.isFinite(parsedMcpLimit) && parsedMcpLimit > 0 ? parsedMcpLimit : 600;
+  async function checkMcpRate(ip: string): Promise<boolean> {
+    try {
+      const { count } = await store.incrRate(`mcp:${ip}`, RATE_LIMIT_WINDOW_MS);
+      return count <= MCP_RATE_MAX_REQ;
+    } catch (err) {
+      logRateLimiterDegraded(err instanceof Error ? err.message : String(err));
+      return checkRateLimitInMap(ip, mcpRateLimitMap, {
+        maxReq: MCP_RATE_MAX_REQ,
+        windowMs: RATE_LIMIT_WINDOW_MS,
+        maxIps: RATE_LIMIT_MAX_IPS,
+      });
+    }
+  }
+
   // Periodic cleanup — avoids O(n) scan on every request.
   setInterval(() => {
     const now = Date.now();
     for (const [k, v] of authRateLimitMap) if (v.resetAt < now) authRateLimitMap.delete(k);
     for (const [k, v] of submitRateLimitMap) if (v.resetAt < now) submitRateLimitMap.delete(k);
+    for (const [k, v] of mcpRateLimitMap) if (v.resetAt < now) mcpRateLimitMap.delete(k);
   }, RATE_LIMIT_WINDOW_MS).unref();
 
   function getClientIp(req: IncomingMessage): string {
@@ -560,6 +585,13 @@ if (args.includes('--http')) {
         error: { code: -32000, message: 'Method not allowed' },
         id: null,
       }));
+      return;
+    }
+
+    // Rate limit before any parsing or per-request server construction.
+    if (!(await checkMcpRate(getClientIp(req)))) {
+      res.writeHead(429, { 'Retry-After': '60', 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', error: { code: -32000, message: 'Too many requests' }, id: null }));
       return;
     }
 

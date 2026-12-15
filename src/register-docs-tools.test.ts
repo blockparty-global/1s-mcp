@@ -14,7 +14,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { createMcpServer } from './create-server.js';
-import { DOCS_TOOL_NAMES, registerDocsTools, serviceForToolCategory } from './register-docs-tools.js';
+import { DOCS_TOOL_NAMES, OPS_TOOL_NAMES, registerDocsTools, serviceForToolCategory } from './register-docs-tools.js';
 import type { Analytics, ToolCallEvent } from './analytics.js';
 
 /**
@@ -147,6 +147,21 @@ describe('documentation tools', () => {
     }
     for (const name of WALLET_TOOL_NAMES) {
       expect(names).not.toContain(name);
+    }
+  });
+
+  /**
+   * The hosted server is anonymous and multi-tenant. 1s_batch_config writes
+   * and deletes a config file shared by every caller of the process and
+   * 1s_setup_check reports the server's own payment setup, so both are
+   * stdio-only. Regressing this re-opens a hole probed on 2026-12-14.
+   */
+  it('does not register the operational tools on HTTP, only on stdio', () => {
+    const http = registeredToolNames('http');
+    const stdio = registeredToolNames('stdio');
+    for (const name of OPS_TOOL_NAMES) {
+      expect(http, `${name} must not be served over HTTP`).not.toContain(name);
+      expect(stdio).toContain(name);
     }
   });
 

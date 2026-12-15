@@ -24,7 +24,7 @@ import { expectedToolCount } from './create-server.js';
 export interface ActualToolCounts {
   /** Total tools registered on the stdio transport (package.json / server.json / plugin.json / marketplace.json count). */
   total: number;
-  /** Total tools registered on the HTTP transport (2 fewer: the wallet-singleton tools are stdio-only). */
+  /** Total tools registered on the HTTP transport (4 fewer: the wallet-singleton and ops tools are stdio-only). */
   totalHttp: number;
   live: number;
   chainUtils: number;
