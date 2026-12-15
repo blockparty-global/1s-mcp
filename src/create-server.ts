@@ -38,6 +38,11 @@ export interface CreateServerOptions {
   instructions?: string;
   /** Override the default bug report endpoint (for dev/testing). */
   bugReportUrl?: string;
+  /**
+   * The caller's own OneSource API key, forwarded by `1s_report_bug` to the
+   * bug report endpoint. HTTP: the per-request key only. stdio: ONESOURCE_API_KEY.
+   */
+  bugReportApiKey?: string;
 }
 
 export interface CreateServerResult {
@@ -92,6 +97,7 @@ export function createMcpServer(opts?: CreateServerOptions): CreateServerResult 
     analytics,
     transport,
     bugReportUrl: opts?.bugReportUrl,
+    apiKey: opts?.bugReportApiKey,
   });
 
   return { server, analytics, client, toolCount: apiCount + docsCount + bugCount };
