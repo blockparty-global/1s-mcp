@@ -168,7 +168,7 @@ The Standard Reserve is an on-chain central-bank protocol on Robinhood Chain (ch
 
 ### Documentation (8 tools)
 
-No authentication required. These answer from a documentation corpus bundled with the server, so they cost nothing and work even before a payment method is configured. They share their names with the standalone `@one-source/docs-mcp` server, which serves the same corpus.
+`1s_setup_check` and `1s_batch_config` require no authentication. To use `1s_report_bug`, provide your OneSource API key. These answer from a documentation corpus bundled with the server, so they cost nothing and work even before a payment method is configured. They share their names with the standalone `@one-source/docs-mcp` server, which serves the same corpus.
 
 | Tool | Description |
 |------|-------------|
@@ -189,7 +189,16 @@ No authentication required.
 |------|---------|-------------|
 | `1s_setup_check` | **Interactive setup & health check** — walks the user through every config choice for both rails (auth method, x402, MPP, payment modes, channel prefs) one decision at a time, every run, plus version/auth/channel/connectivity status | First thing to call — to set up, change configuration, or troubleshoot |
 | `1s_batch_config` | View or change payment-channel preferences (autonomy, threshold, x402 deposit multiplier, MPP session deposit cap, default mode) and persist them across restarts — no config editing required | Configure channel behaviour from the session |
-| `1s_report_bug` | Report bugs to Slack (or GitHub Issues fallback) | When a tool errors or user wants to report an issue |
+| `1s_report_bug` | Send an authenticated bug report to OneSource | When a tool errors or user wants to report an issue |
+
+
+### Bug reports
+
+To report through the hosted `https://api.onesource.io/mcp` endpoint, send your OneSource API key in the `X-Api-Key` header. Reports use your caller key; the server startup key cannot identify you. Keys containing whitespace receive a `401` response when reporting.
+
+Local standard-input transport uses your configured `ONESOURCE_API_KEY`. For local development, set `ONESOURCE_BUG_REPORT_URL` to override the report destination. Hosted reporting always sends to `https://api.onesource.io/api/bugs`.
+
+If delivery cannot be confirmed, the report might have reached the team. Do not resend automatically.
 
 ## Networks
 

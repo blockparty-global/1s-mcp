@@ -9,6 +9,7 @@
  */
 
 import { parseBearerToken } from './auth-header.js';
+import { isReportCall } from './report-auth.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 
 const args = process.argv.slice(2);
@@ -199,9 +200,6 @@ if (args.includes('--http')) {
     }
   }
 
-  // Bug report endpoint (silent override for dev/testing)
-  const bugReportUrl = process.env.ONESOURCE_BUG_REPORT_URL;
-
   // Check for updates (non-blocking, 3s timeout)
   const latestVersion = await checkLatestVersion();
   const instructions = buildInstructions(VERSION, latestVersion, authMethod, batchPrefs.prompt, batchPrefs.threshold, expectedToolCount('http'));
@@ -220,7 +218,7 @@ if (args.includes('--http')) {
   // Shared singletons — reused across stateless per-request servers
   const sharedAnalytics = createAnalytics();
   console.error(`[onesource] analytics: ${process.env.ONESOURCE_ANALYTICS === 'false' ? 'disabled' : `dashboard (${process.env.ONESOURCE_ANALYTICS_URL})`}`);
-  console.error(`[onesource] bug reporting: ${bugReportUrl ?? 'https://1s-analytics.vercel.app/api/bugs'}`);
+  console.error('[onesource] bug reporting: https://api.onesource.io/api/bugs');
   const sharedClient = createClientFromEnv({ fetch: x402Fetch, apiKey });
 
   // Compute tool count once at startup (server object is discarded)
@@ -231,7 +229,6 @@ if (args.includes('--http')) {
     authMethod,
     x402Address,
     instructions,
-    bugReportUrl,
   });
 
   // Static file serving — web frontend built to web/out/ by npm run build:web
@@ -671,7 +668,7 @@ if (args.includes('--http')) {
       authMethod: requestAuthMethod,
       x402Address,
       instructions: requestInstructions,
-      bugReportUrl,
+      reportAuth: { apiKey: requestApiKey, authMethod: requestApiKey ? 'api_key' : 'none' },
     });
     const httpTransport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
@@ -685,6 +682,10 @@ if (args.includes('--http')) {
 
     try {
       await server.connect(httpTransport);
+      if (isReportCall(parsedBody)) {
+        res.setTimeout(35_000);
+        res.prependOnceListener('finish', () => req.socket.setTimeout(10_000));
+      }
       await httpTransport.handleRequest(req, res, parsedBody);
     } catch {
       if (!res.headersSent) {
@@ -803,12 +804,12 @@ if (args.includes('--http')) {
   }
 
   const client = createClientFromEnv({ fetch: x402Fetch, apiKey });
-  const { server, analytics } = createMcpServer({ client, transport: 'stdio', authMethod, x402Address, instructions, bugReportUrl });
+  const { server, analytics } = createMcpServer({ client, transport: 'stdio', authMethod, x402Address, instructions, bugReportUrl, reportAuth: { apiKey, authMethod } });
   const stdioTransport = new StdioServerTransport();
   await server.connect(stdioTransport);
   console.error('[onesource] Server connected via stdio');
   console.error(`[onesource] analytics: ${process.env.ONESOURCE_ANALYTICS === 'false' ? 'disabled' : `dashboard (${process.env.ONESOURCE_ANALYTICS_URL})`}`);
-  console.error(`[onesource] bug reporting: ${bugReportUrl ?? 'https://1s-analytics.vercel.app/api/bugs'}`);
+  console.error(`[onesource] bug reporting: ${bugReportUrl ?? 'https://api.onesource.io/api/bugs'}`);
 
   analytics.trackService({
     type: 'service_start',

@@ -22,6 +22,7 @@ import { registerDocsTools, DOCS_TOOL_COUNT } from './register-docs-tools.js';
 import { registerBugReportTool } from './register-bug-report-tool.js';
 import { createAnalytics, type Analytics } from './analytics.js';
 import { VERSION } from './version.js';
+import type { ReportAuth } from './report-auth.js';
 
 export interface CreateServerOptions {
   /** Override the default analytics instance (for sharing across HTTP requests). */
@@ -38,6 +39,7 @@ export interface CreateServerOptions {
   instructions?: string;
   /** Override the default bug report endpoint (for dev/testing). */
   bugReportUrl?: string;
+  reportAuth?: ReportAuth;
 }
 
 export interface CreateServerResult {
@@ -92,6 +94,7 @@ export function createMcpServer(opts?: CreateServerOptions): CreateServerResult 
     analytics,
     transport,
     bugReportUrl: opts?.bugReportUrl,
+    reportAuth: opts?.reportAuth,
   });
 
   return { server, analytics, client, toolCount: apiCount + docsCount + bugCount };

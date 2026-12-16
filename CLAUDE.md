@@ -116,7 +116,7 @@ On startup, `cli.ts` checks the npm registry for the latest version (3s timeout,
 | `ONESOURCE_BASE_URL` | Override API base URL |
 | `ONESOURCE_ANALYTICS` | Analytics backend: `noop`, `stderr`, or `dashboard` |
 | `PORT` | HTTP server port (default 3000) |
-| `BUG_REPORT_ENDPOINT` | Override bug report POST URL |
+| `ONESOURCE_BUG_REPORT_URL` | Override the bug report POST URL for local standard-input transport only |
 | `VALKEY_URL` | HTTP mode only. When set, OAuth flow state (authState, pendingCode, CSRF cookies, rate limits) lives in a shared Valkey store instead of per-process memory, so the server runs correctly on ≥2 replicas. Unset → in-memory (single-process). On startup the server connects + PINGs; if it fails, it refuses to start (fail loud, redacted error). |
 | `VALKEY_PASSWORD` | Password for an authenticated Valkey instance (paired with `VALKEY_URL`). |
 
