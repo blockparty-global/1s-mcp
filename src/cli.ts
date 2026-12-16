@@ -384,6 +384,7 @@ if (args.includes('--http')) {
     }
   }
 
+  const activeSocketRequests = new WeakMap<object, number>();
   const httpServer = createServer(async (req, res) => {
     const path = req.url?.split('?')[0] ?? '/';
 
@@ -625,6 +626,19 @@ if (args.includes('--http')) {
     // handed to handleRequest below as its third `parsedBody` argument — the SDK can
     // no longer read the body itself. Two readers is not an option: the first one wins
     // and the other sees an exhausted stream.
+    const socket = req.socket;
+    activeSocketRequests.set(socket, (activeSocketRequests.get(socket) ?? 0) + 1);
+    let socketRequestActive = true;
+    const releaseSocketRequest = () => {
+      if (!socketRequestActive) return;
+      socketRequestActive = false;
+      const remaining = (activeSocketRequests.get(socket) ?? 1) - 1;
+      if (remaining === 0) activeSocketRequests.delete(socket);
+      else activeSocketRequests.set(socket, remaining);
+    };
+    res.once('finish', releaseSocketRequest);
+    res.once('close', releaseSocketRequest);
+
     let parsedBody: unknown;
     try {
       const raw = await readBody(req, 65536);
@@ -680,11 +694,15 @@ if (args.includes('--http')) {
       server.close();
     });
 
+    const reportCall = isReportCall(parsedBody);
+    res.setTimeout(reportCall ? 35_000 : 10_000);
+
     try {
       await server.connect(httpTransport);
-      if (isReportCall(parsedBody)) {
-        res.setTimeout(35_000);
-        res.prependOnceListener('finish', () => req.socket.setTimeout(10_000));
+      if (reportCall) {
+        res.once('finish', () => {
+          if (!activeSocketRequests.has(socket)) socket.setTimeout(10_000);
+        });
       }
       await httpTransport.handleRequest(req, res, parsedBody);
     } catch {
