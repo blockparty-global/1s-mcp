@@ -1,225 +1,152 @@
-/**
- * Register the 1s_report_bug tool onto a shared McpServer.
- *
- * Sends structured bug reports to the OneSource bug report endpoint,
- * which forwards them to Slack. The endpoint requires an authenticated
- * caller: the caller's own OneSource API key is forwarded as a Bearer token,
- * and a caller without one never causes a network request. The endpoint URL
- * defaults to the analytics dashboard.
- */
-
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import type { RequestHandlerExtra } from '@modelcontextprotocol/sdk/shared/protocol.js';
-import type { ServerRequest, ServerNotification } from '@modelcontextprotocol/sdk/types.js';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
-
-import type { Analytics, ToolCallEvent } from './analytics.js';
-import { errorCategoryFromMessage } from './analytics.js';
+import type { Analytics, ErrorCategory } from './analytics.js';
+import { resolveReportAuth, type ReportAuth } from './report-auth.js';
 import { VERSION } from './version.js';
 
-/** Default bug report endpoint (analytics dashboard). */
-const DEFAULT_BUG_REPORT_URL = 'https://1s-analytics.vercel.app/api/bugs';
+const DEFAULT_BUG_REPORT_URL = 'https://api.onesource.io/api/bugs';
+const MANUAL_GUIDANCE = 'Report the issue manually at https://github.com/blockparty-global/1s-mcp/issues. Exclude credentials and private report details.';
 export const BUG_REPORT_TOOL_NAMES = Object.freeze(['1s_report_bug'] as const);
 
-const ISSUES_URL = 'https://github.com/blockparty-global/1s-mcp/issues';
+export const REPORT_ERROR_CONTRACT = {
+  invalid_report: [400, 'The report is invalid.'],
+  authentication_required: [401, 'Reporting authentication is required.'],
+  report_too_large: [413, 'The report exceeds the size limit.'],
+  unsupported_media_type: [415, 'The report requires uncompressed JSON.'],
+  method_not_allowed: [405, 'Use POST to submit a report.'],
+  report_limit_exceeded: [429, 'The report limit is reached. Try again after the specified delay.'],
+  report_delivery_failed: [502, 'Slack rejected the report.'],
+  report_outcome_unknown: [502, 'Delivery could not be confirmed. The report might have been delivered. Do not retry automatically.'],
+  reporting_unavailable: [503, 'Bug reporting is temporarily unavailable.'],
+} as const;
 
-/** Same shape the HTTP transport accepts for a key: printable ASCII, no spaces, bounded. */
-const API_KEY_SHAPE = /^[\x21-\x7E]{1,512}$/;
+const messages = {
+  received: 'Bug report sent to the OneSource team. Thank you for reporting this issue.',
+  authentication_required: 'Send your OneSource API key in the X-Api-Key header to report bugs.',
+  authentication_rejected: 'Bug report key was rejected. Send your OneSource API key in the X-Api-Key header to report bugs.',
+  invalid_report: 'Bug report is invalid. Check the report fields.',
+  report_too_large: 'Bug report is too large. Use at most 32,768 bytes.',
+  unsupported_media_type: 'Bug reporting rejected the request format.',
+  method_not_allowed: 'Bug reporting rejected the request method.',
+  report_limit_exceeded: 'Bug report limit reached. Try again later.',
+  report_delivery_failed: 'Slack rejected the report. The report was not confirmed as received.',
+  report_outcome_unknown: REPORT_ERROR_CONTRACT.report_outcome_unknown[1],
+  reporting_unavailable: 'Bug reporting is unavailable. Try again later.',
+  dependency_error: 'Bug reporting returned an unexpected response. Try again later.',
+} as const;
+type ReportOutcome = keyof typeof messages;
 
-/** A failure whose message is already safe to show the caller (never carries response bodies or the key). */
-class BugReportError extends Error {}
-
-/** Map the endpoint's HTTP status to a fixed, caller-safe message. */
-function messageForStatus(status: number): string {
-  if (status === 401 || status === 403) {
-    return 'The bug report service did not accept your OneSource API key. Check that the key is valid and active.';
-  }
-  if (status === 429) {
-    return 'Bug report rate limit reached. Try again later.';
-  }
-  if (status >= 500) {
-    return 'The bug report service is temporarily unavailable. Try again later.';
-  }
-  return `The bug report service rejected the report (HTTP ${status}).`;
+function boundedText(limit: number) {
+  return z.string().refine((value) => Array.from(value).length <= limit);
 }
 
-function hashSession(sessionId: string | undefined): string | undefined {
-  if (!sessionId) return undefined;
-  return createHash('sha256').update(sessionId).digest('hex').slice(0, 16);
-}
+const inputSchema = z.object({
+  description: z.string().describe('Describe the problem and expected behavior. Use 10–3,000 characters after trimming.'),
+  tool_name: z.string().optional(),
+  error_message: z.string().optional(),
+  severity: z.enum(['low', 'medium', 'high', 'critical']).optional(),
+  network: z.string().optional(),
+  steps_to_reproduce: z.string().optional(),
+}).strict();
 
-interface BugReportInput {
-  description: string;
-  tool_name?: string;
-  error_message?: string;
-  severity?: string;
-  network?: string;
-  steps_to_reproduce?: string;
-}
+const payloadSchema = z.object({
+  description: boundedText(3000).refine((value) => Array.from(value).length >= 10),
+  tool_name: boundedText(100).refine((value) => /^1s_[a-z][a-z0-9_]*[a-z0-9]$/.test(value)).optional(),
+  error_message: boundedText(1000).optional(),
+  severity: z.enum(['low', 'medium', 'high', 'critical']),
+  network: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9 ._-]{0,99}$/).optional(),
+  steps_to_reproduce: boundedText(2000).optional(),
+  context: z.object({
+    mcp_version: boundedText(64).refine((value) => value.trim().length > 0),
+    transport: z.enum(['http', 'stdio', 'unknown']),
+    timestamp: z.string().max(40).datetime({ offset: true }),
+  }).strict(),
+}).strict();
 
 export interface RegisterBugReportToolOptions {
   server: McpServer;
   analytics: Analytics;
   transport?: 'stdio' | 'http';
-  /** Override the default bug report endpoint (for dev/testing). */
   bugReportUrl?: string;
-  /**
-   * The CALLER's OneSource API key, forwarded as `Authorization: Bearer`.
-   * Pass the per-request key in HTTP mode (never the server's own startup key,
-   * which would authenticate anonymous callers) and ONESOURCE_API_KEY in stdio.
-   * When absent or malformed the tool refuses without making a request.
-   */
+  reportAuth?: ReportAuth;
   apiKey?: string;
 }
 
-/**
- * Register the bug report tool and return the tool count (1).
- */
+function responseOutcome(status: number, body: unknown): ReportOutcome {
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) return 'dependency_error';
+  if (status === 200) {
+    return Object.keys(body).length === 1 && (body as { status?: unknown }).status === 'received' ? 'received' : 'dependency_error';
+  }
+  if (Object.keys(body).length !== 1) return 'dependency_error';
+  const error = (body as { error?: unknown }).error;
+  if (error === null || typeof error !== 'object' || Array.isArray(error) || Object.keys(error).length !== 2) return 'dependency_error';
+  const { code, message } = error as { code?: unknown; message?: unknown };
+  if (typeof code !== 'string' || !Object.hasOwn(REPORT_ERROR_CONTRACT, code)) return 'dependency_error';
+  const contract = REPORT_ERROR_CONTRACT[code as keyof typeof REPORT_ERROR_CONTRACT];
+  if (status !== contract[0] || message !== contract[1]) return 'dependency_error';
+  return code === 'authentication_required' ? 'authentication_rejected' : code as ReportOutcome;
+}
+
+function errorCategory(outcome: ReportOutcome): ErrorCategory {
+  if (outcome === 'authentication_required' || outcome === 'authentication_rejected') return 'auth_failed';
+  if (['invalid_report', 'report_too_large', 'unsupported_media_type'].includes(outcome)) return 'invalid_params';
+  return outcome === 'report_limit_exceeded' ? 'rate_limit' : 'upstream_error';
+}
+
 export function registerBugReportTool(opts: RegisterBugReportToolOptions): number {
   const { server, analytics, transport } = opts;
-  const bugReportUrl = opts.bugReportUrl ?? DEFAULT_BUG_REPORT_URL;
-  const apiKey = opts.apiKey && API_KEY_SHAPE.test(opts.apiKey) ? opts.apiKey : undefined;
-
-  server.registerTool(
-    BUG_REPORT_TOOL_NAMES[0],
-    {
-      title: 'Report Bug',
-      description: 'Report a bug or issue to the OneSource team. Use when a tool returns an unexpected error or when the user asks to report a problem. Free, no payment required, but requires an authenticated OneSource API key.',
-      inputSchema: z.object({
-      description: z.string().describe('What went wrong — describe the bug, what you expected, and what actually happened.'),
-      tool_name: z.string().optional().describe('The MCP tool that produced the error (e.g. 1s_network_info, 1s_erc20_balance_live).'),
-      error_message: z.string().optional().describe('The error message or relevant output from the failed tool call.'),
-      severity: z.enum(['low', 'medium', 'high', 'critical']).optional().describe('Bug severity: low (cosmetic), medium (degraded function), high (feature broken), critical (server crash or data loss).'),
-      network: z.string().optional().describe('The blockchain network involved, if applicable (e.g. ethereum, sepolia).'),
-      steps_to_reproduce: z.string().optional().describe('Steps to reproduce the issue, if known.'),
-    }).shape,
-      annotations: { readOnlyHint: false, destructiveHint: false },
-    },
-    async (input: BugReportInput, extra: RequestHandlerExtra<ServerRequest, ServerNotification>) => {
-      const start = performance.now();
-      const inputKeys = Object.keys(input);
-      const sessionHash = hashSession(extra.sessionId);
-      const clientInfo = server.server.getClientVersion();
-
-      const base: Omit<ToolCallEvent, 'success' | 'response_size' | 'error_category' | 'duration_ms'> = {
-        type: 'tool_call',
-        service: 'onesource-ops',
-        tool: '1s_report_bug',
-        category: 'ops',
-        timestamp: new Date().toISOString(),
-        input_params: inputKeys,
-        version: VERSION,
-        auth_method: 'none',
-        client_name: clientInfo?.name,
-        client_version: clientInfo?.version,
-        session_id: sessionHash,
-        transport,
-        source: 'unified',
-      };
-
+  const reportAuth = resolveReportAuth(opts.reportAuth, opts.apiKey);
+  const authMethod = reportAuth.authMethod;
+  const bugReportUrl = transport === 'http' ? DEFAULT_BUG_REPORT_URL : opts.bugReportUrl ?? DEFAULT_BUG_REPORT_URL;
+  server.registerTool(BUG_REPORT_TOOL_NAMES[0], {
+    title: 'Report bug',
+    description: 'Report a bug using your OneSource API key. No payment required.',
+    inputSchema,
+    annotations: { readOnlyHint: false, destructiveHint: false },
+  }, async (input, extra) => {
+    const start = performance.now();
+    function result(outcome: ReportOutcome, text: string = messages[outcome]) {
+      const success = outcome === 'received';
+      const safeText = success ? text : `${text}\n\n${MANUAL_GUIDANCE}`;
+      analytics.trackTool({
+        type: 'tool_call', service: 'onesource-ops', tool: '1s_report_bug', category: 'ops',
+        timestamp: new Date().toISOString(), input_params: Object.keys(input), version: VERSION,
+        auth_method: authMethod, session_id: extra.sessionId ? createHash('sha256').update(extra.sessionId).digest('hex').slice(0, 16) : undefined,
+        transport, source: 'unified', duration_ms: Math.round(performance.now() - start),
+        success, response_size: safeText.length, ...(success ? {} : { error_category: errorCategory(outcome) }),
+      });
+      console.error(JSON.stringify({ event: 'bug_report', auth_method: authMethod, outcome }));
+      return { ...(success ? {} : { isError: true }), content: [{ type: 'text' as const, text: safeText }] };
+    }
+    if (!reportAuth.apiKey) return result('authentication_required');
+    const validated = payloadSchema.safeParse({
+      ...input, description: input.description.trim(), tool_name: input.tool_name?.trim(), network: input.network?.trim(),
+      severity: input.severity ?? 'medium',
+      context: { mcp_version: VERSION, transport: transport ?? 'unknown', timestamp: new Date().toISOString() },
+    });
+    if (!validated.success) return result('invalid_report');
+    const body = JSON.stringify(validated.data);
+    if (Buffer.byteLength(body, 'utf8') > 32_768) return result('report_too_large');
+    try {
+      const response = await fetch(bugReportUrl, {
+        method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${reportAuth.apiKey}` },
+        body, redirect: 'manual', signal: AbortSignal.timeout(30_000),
+      });
+      let responseBody: unknown;
       try {
-        // Authenticated callers only. Checked before anything else so an
-        // anonymous caller gets one clear answer and never reaches the network.
-        if (!apiKey) {
-          return {
-            isError: true,
-            content: [{
-              type: 'text' as const,
-              text: `Bug reports require an authenticated OneSource API key, and none is configured for this connection. Report the issue manually at: ${ISSUES_URL}`,
-            }],
-          };
-        }
-
-        const descriptionTrimmed = input.description?.trim() ?? '';
-        const toolNameTrimmed = input.tool_name?.trim();
-        const networkTrimmed = input.network?.trim();
-
-        if (descriptionTrimmed.length < 10) {
-          return {
-            isError: true,
-            content: [{ type: 'text' as const, text: 'Bug report requires a description of at least 10 characters.' }],
-          };
-        }
-        if (toolNameTrimmed && !/^1s_[a-z][a-z0-9_]*[a-z0-9]$/.test(toolNameTrimmed)) {
-          return {
-            isError: true,
-            content: [{ type: 'text' as const, text: 'Invalid tool_name. Must be a valid OneSource tool name (e.g. 1s_network_info, 1s_erc20_balance_live).' }],
-          };
-        }
-        if (networkTrimmed !== undefined && (networkTrimmed.length === 0 || networkTrimmed.length > 100)) {
-          return {
-            isError: true,
-            content: [{ type: 'text' as const, text: 'Network field is too long. Use a blockchain network name like ethereum or sepolia.' }],
-          };
-        }
-
-        // Build the payload — structured JSON, backend handles formatting
-        const payload = {
-          description: descriptionTrimmed.slice(0, 3000),
-          tool_name: toolNameTrimmed?.slice(0, 100),
-          error_message: input.error_message?.slice(0, 1000),
-          severity: input.severity ?? 'medium',
-          network: networkTrimmed,
-          steps_to_reproduce: input.steps_to_reproduce?.slice(0, 2000),
-          context: {
-            mcp_version: VERSION,
-            transport: transport ?? 'unknown',
-            timestamp: new Date().toISOString(),
-          },
-        };
-
-        const res = await fetch(bugReportUrl, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${apiKey}`,
-          },
-          body: JSON.stringify(payload),
-          signal: AbortSignal.timeout(10_000),
-        });
-
-        if (!res.ok) {
-          // Fixed messages only: the response body is not echoed to the caller.
-          throw new BugReportError(messageForStatus(res.status));
-        }
-
-        const durationMs = Math.round(performance.now() - start);
-        const successText = 'Bug report sent to the OneSource team. Thank you for reporting this issue.';
-
-        analytics.trackTool({
-          ...base,
-          duration_ms: durationMs,
-          success: true,
-          response_size: successText.length,
-        });
-
-        return { content: [{ type: 'text' as const, text: successText }] };
-      } catch (err: unknown) {
-        const durationMs = Math.round(performance.now() - start);
-        // BugReportError text is fixed. Anything else (network failure, timeout)
-        // is redacted of the key defensively before it can reach analytics or the caller.
-        const raw = err instanceof Error ? err.message : String(err);
-        const message = apiKey ? raw.split(apiKey).join('[redacted]') : raw;
-
-        analytics.trackTool({
-          ...base,
-          duration_ms: durationMs,
-          success: false,
-          error_category: errorCategoryFromMessage(message),
-          response_size: 0,
-        });
-
-        return {
-          isError: true,
-          content: [{
-            type: 'text' as const,
-            text: `Failed to send bug report: ${message.slice(0, 500)}\n\nPlease report the bug manually at: ${ISSUES_URL}`,
-          }],
-        };
+        responseBody = await response.json();
+      } catch (error) {
+        if (!(error instanceof SyntaxError)) throw error;
       }
-    },
-  );
-
+      const outcome = responseOutcome(response.status, responseBody);
+      const retry = response.headers.get('Retry-After');
+      const text = outcome === 'report_limit_exceeded' && retry !== null && /^\d+$/.test(retry) && Number.isSafeInteger(Number(retry))
+        ? `Bug report limit reached. Try again after ${Number(retry)} seconds.` : undefined;
+      return result(outcome, text);
+    } catch {
+      return result('report_outcome_unknown');
+    }
+  });
   return 1;
 }

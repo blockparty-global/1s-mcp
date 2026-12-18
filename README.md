@@ -177,7 +177,7 @@ The Standard Reserve is an on-chain central-bank protocol on Robinhood Chain (ch
 
 ### Documentation (8 tools)
 
-No authentication required. These answer from a documentation corpus bundled with the server, so they cost nothing and work even before a payment method is configured. They share their names with the standalone `@one-source/docs-mcp` server, which serves the same corpus.
+`1s_setup_check` and `1s_batch_config` require no authentication. To use `1s_report_bug`, provide your OneSource API key. These answer from a documentation corpus bundled with the server, so they cost nothing and work even before a payment method is configured. They share their names with the standalone `@one-source/docs-mcp` server, which serves the same corpus.
 
 
 | Tool                          | Description                                                                    |
@@ -194,15 +194,32 @@ No authentication required. These answer from a documentation corpus bundled wit
 
 ### Setup & Ops (3 tools)
 
-No authentication required.
+Setup tools require no authentication. Bug reporting requires your OneSource API key.
 
 
 | Tool              | Purpose                                                 | When to use                                              |
 | ----------------- | ------------------------------------------------------- | -------------------------------------------------------- |
 | `1s_setup_check`  | **Interactive setup & health check.** Walks the user through every configuration choice for both rails (auth method, x402, MPP, payment modes, channel prefs) one decision at a time — every run, even when already configured — plus version, auth status, channel status, and connectivity | First thing to call — to set up, change configuration, or troubleshoot |
 | `1s_batch_config` | View or change payment-channel preferences (autonomy, threshold, x402 deposit multiplier, MPP session deposit cap, default mode) and persist them across restarts — no config editing required | Configure channel behaviour from the session |
-| `1s_report_bug`   | Report bugs to Slack (requires an API key; else GitHub Issues) | When a tool errors or user wants to report an issue      |
+| `1s_report_bug`   | Send an authenticated bug report to OneSource        | When a tool errors or user wants to report an issue      |
 
+
+
+### Bug reports
+
+To report through the hosted `https://api.onesource.io/mcp` endpoint, send your OneSource API key in the `X-Api-Key` header. Reports use your caller key. Anonymous and payment-only connections cannot use the server startup key to report bugs. Report keys must contain 1–512 printable ASCII characters without spaces.
+
+Local standard-input transport uses your configured `ONESOURCE_API_KEY`. For local development, set `ONESOURCE_BUG_REPORT_URL` to override the report destination. Hosted reporting always sends to `https://api.onesource.io/api/bugs`.
+
+If delivery cannot be confirmed, the report might have reached the team. Do not resend automatically.
+
+For manual reporting, use [GitHub Issues](https://github.com/blockparty-global/1s-mcp/issues). Exclude credentials and private report details.
+
+Programmatic callers can supply `reportAuth` or the compatibility alias `bugReportApiKey` (`apiKey` for `registerBugReportTool`). Matching explicit keys are accepted. Conflicting keys, or an alias with an anonymous or payment-only `reportAuth`, cause a fixed configuration error before delivery. Missing report credentials never use the API client's key.
+
+Reports accept descriptions of 10–3,000 Unicode characters, error messages of up to 1,000, and reproduction steps of up to 2,000. Network names must match `^[A-Za-z0-9][A-Za-z0-9 ._-]{0,99}$`. The serialized report must fit within 32,768 bytes. Reports use a 30-second fetch deadline and a 35-second socket timeout; other requests retain a separate 10-second processing deadline.
+
+The receiver requires a gateway relay credential and verified license identity. Gateway implementation and deployed reporting remain unverified.
 
 ## Networks
 

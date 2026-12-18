@@ -22,6 +22,7 @@ import { registerDocsTools, docsToolCountFor } from './register-docs-tools.js';
 import { registerBugReportTool } from './register-bug-report-tool.js';
 import { createAnalytics, type Analytics } from './analytics.js';
 import { VERSION } from './version.js';
+import { resolveReportAuth, type ReportAuth } from './report-auth.js';
 
 export interface CreateServerOptions {
   /** Override the default analytics instance (for sharing across HTTP requests). */
@@ -38,11 +39,9 @@ export interface CreateServerOptions {
   instructions?: string;
   /** Override the default bug report endpoint (for dev/testing). */
   bugReportUrl?: string;
-  /**
-   * The caller's own OneSource API key, forwarded by `1s_report_bug` to the
-   * bug report endpoint. HTTP: the per-request key only. stdio: ONESOURCE_API_KEY.
-   */
+  reportAuth?: ReportAuth;
   bugReportApiKey?: string;
+  requestSignal?: AbortSignal;
 }
 
 export interface CreateServerResult {
@@ -67,6 +66,7 @@ export function expectedToolCount(transport?: 'stdio' | 'http'): number {
  * Create a unified MCP server with all OneSource tools.
  */
 export function createMcpServer(opts?: CreateServerOptions): CreateServerResult {
+  const reportAuth = resolveReportAuth(opts?.reportAuth, opts?.bugReportApiKey);
   const analytics = opts?.analytics ?? createAnalytics();
   const transport = opts?.transport;
 
@@ -82,6 +82,7 @@ export function createMcpServer(opts?: CreateServerOptions): CreateServerResult 
     client: opts?.client,
     authMethod: opts?.authMethod,
     x402Address: opts?.x402Address,
+    requestSignal: opts?.requestSignal,
   });
 
   const docsCount = registerDocsTools({
@@ -97,7 +98,7 @@ export function createMcpServer(opts?: CreateServerOptions): CreateServerResult 
     analytics,
     transport,
     bugReportUrl: opts?.bugReportUrl,
-    apiKey: opts?.bugReportApiKey,
+    reportAuth,
   });
 
   return { server, analytics, client, toolCount: apiCount + docsCount + bugCount };

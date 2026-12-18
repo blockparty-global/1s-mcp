@@ -116,9 +116,22 @@ On startup, `cli.ts` checks the npm registry for the latest version (3s timeout,
 | `ONESOURCE_BASE_URL` | Override API base URL |
 | `ONESOURCE_ANALYTICS` | Analytics backend: `noop`, `stderr`, or `dashboard` |
 | `PORT` | HTTP server port (default 3000) |
-| `ONESOURCE_BUG_REPORT_URL` | Override bug report POST URL (dev/testing) |
+| `ONESOURCE_BUG_REPORT_URL` | Override the bug report POST URL for local standard-input transport only |
 | `VALKEY_URL` | HTTP mode only. When set, OAuth flow state (authState, pendingCode, CSRF cookies, rate limits) lives in a shared Valkey store instead of per-process memory, so the server runs correctly on ≥2 replicas. Unset → in-memory (single-process). On startup the server connects + PINGs; if it fails, it refuses to start (fail loud, redacted error). |
 | `VALKEY_PASSWORD` | Password for an authenticated Valkey instance (paired with `VALKEY_URL`). |
+
+Bug reporting uses explicit caller credentials in `reportAuth`. The factory
+`bugReportApiKey` and registrar `apiKey` aliases remain supported; reject
+conflicting keys and aliases beside anonymous or payment-only contexts.
+Never read the startup or API client key as a reporting fallback. Hosted
+delivery stays pinned to `https://api.onesource.io/api/bugs` with redirects
+disabled and one attempt. Classify only the exact receiver response contract.
+Unconfirmed delivery must warn against automatic retries.
+
+Keep report fetches at 30 seconds and report sockets at 35 seconds. Track
+reports separately on shared sockets. Non-report requests have independent
+10-second processing deadlines and cannot destroy a connection with an
+active report. Release tracking and cancel timers on response finish or close.
 
 **Multi-replica note:** the hosted server may run on ≥2 replicas only when the image is ≥5.9.0 **and** `VALKEY_URL` points at a live Valkey — any pod can then serve any step of the OAuth flow. Without `VALKEY_URL` the server must stay single-replica (per-process state does not cross pods). See the "OAuth Multi-Replica" phase in `testing.md` for the cross-pod verification procedure.
 

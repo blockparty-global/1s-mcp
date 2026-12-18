@@ -114,4 +114,50 @@ describe('hosted HTTP server lockdown', () => {
     const res = await fetch(`http://127.0.0.1:${port}/health`);
     expect(res.status).toBe(200);
   });
+
+  it('applies the address limit before JSON parsing', async () => {
+    const res = await fetch(`http://127.0.0.1:${port}/mcp`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{invalid-json',
+    });
+    expect(res.status).toBe(429);
+    await res.text();
+  });
+
+  it('uses the rightmost forwarded address only with a trusted proxy', async () => {
+    const proxyPort = await freePort();
+    const env = {
+      ...process.env, PORT: String(proxyPort), ONESOURCE_ANALYTICS: 'false',
+      MCP_RATE_LIMIT_PER_MIN: '2', TRUSTED_PROXY: 'true',
+    };
+    delete env.ONESOURCE_API_KEY;
+    delete env.X402_PRIVATE_KEY;
+    delete env.MPP_PRIVATE_KEY;
+    delete env.VALKEY_URL;
+    const child = spawn(process.execPath, [cli, '--http'], { env, stdio: ['ignore', 'ignore', 'pipe'] });
+    try {
+      const deadline = Date.now() + 4_000;
+      for (;;) {
+        try {
+          if ((await fetch(`http://127.0.0.1:${proxyPort}/health`)).ok) break;
+        } catch {}
+        if (Date.now() >= deadline) throw new Error('Trusted-proxy fixture did not start');
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      const body = { jsonrpc: '2.0', id: 1, method: 'tools/list' };
+      for (const prefix of ['203.0.113.1', '203.0.113.2']) {
+        const response = await post(proxyPort, body, { 'X-Forwarded-For': `${prefix}, 198.51.100.1` });
+        expect(response.status).toBe(200);
+        await response.text();
+      }
+      const limited = await post(proxyPort, body, { 'X-Forwarded-For': '203.0.113.3, 198.51.100.1' });
+      expect(limited.status).toBe(429);
+      await limited.text();
+      const separate = await post(proxyPort, body, { 'X-Forwarded-For': '203.0.113.3, 198.51.100.2' });
+      expect(separate.status).toBe(200);
+      await separate.text();
+    } finally {
+      child.kill();
+      await new Promise<void>((resolve) => child.exitCode === null ? child.once('exit', () => resolve()) : resolve());
+    }
+  }, 6_000);
 });
