@@ -3,6 +3,18 @@ export interface ReportAuth {
   authMethod: 'api_key' | 'x402' | 'mpp' | 'none';
 }
 
+export function resolveReportAuth(reportAuth?: ReportAuth, alias?: string): ReportAuth {
+  if (alias !== undefined && reportAuth !== undefined
+    && (reportAuth.authMethod !== 'api_key' || reportAuth.apiKey !== alias)) {
+    throw new Error('Conflicting bug report authentication configuration.');
+  }
+  const resolved = reportAuth ?? (alias === undefined ? { authMethod: 'none' as const } : { authMethod: 'api_key' as const, apiKey: alias });
+  if (resolved.authMethod !== 'api_key' || !resolved.apiKey || !/^[\x21-\x7E]{1,512}$/.test(resolved.apiKey)) {
+    return { authMethod: resolved.authMethod === 'api_key' ? 'none' : resolved.authMethod };
+  }
+  return { authMethod: 'api_key', apiKey: resolved.apiKey };
+}
+
 export function isReportCall(parsedBody: unknown): boolean {
   if (Array.isArray(parsedBody)) return parsedBody.some(isSingleReportCall);
   return isSingleReportCall(parsedBody);

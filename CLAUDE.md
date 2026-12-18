@@ -68,9 +68,9 @@ Shipping new upstream tools = bump `@one-source/api-mcp` to the version that has
 
 ### Tool counts
 
-**The server never hardcodes its tool count.** `expectedToolCount(transport)` in `create-server.ts` computes it from the same tables the registrars iterate (`apiToolsFor(transport)` + `DOCS_TOOL_COUNT` + 1 for `1s_report_bug`). `cli.ts` quotes it in the MCP instructions, and check 4 of `scripts/validate-mcp.mjs` asserts it equals what `createMcpServer()` actually registered. `DOCS_TOOL_COUNT` in `register-docs-tools.ts` is the 8 docs tools plus the 2 ops tools (`OPS_TOOL_NAMES`). A hardcoded count went stale at 38 while the server grew to 65, which is why this exists.
+**The server never hardcodes its tool count.** `expectedToolCount(transport)` in `create-server.ts` computes it from the same tables the registrars iterate (`apiToolsFor(transport)` + `DOCS_TOOL_COUNT` + 1 for `1s_report_bug`). `cli.ts` quotes it in the MCP instructions, and check 4 of `scripts/validate-mcp.mjs` asserts it equals what `createMcpServer()` actually registered. `docsToolCountFor(transport)` in `register-docs-tools.ts` is the 8 docs tools, plus the 2 ops tools (`OPS_TOOL_NAMES`) on stdio only. A hardcoded count went stale at 38 while the server grew to 65, which is why this exists.
 
-HTTP registers 2 fewer tools than stdio: `1s_payment_mode` and `1s_refund` (`STDIO_ONLY_API_TOOL_NAMES`) operate on a module-level payment singleton that can't be shared across tenants. So `GET /health` on the hosted server reports the HTTP count.
+HTTP registers 4 fewer tools than stdio. `1s_payment_mode` and `1s_refund` (`STDIO_ONLY_API_TOOL_NAMES`) operate on a module-level payment singleton that can't be shared across tenants. `1s_setup_check` and `1s_batch_config` (`OPS_TOOL_NAMES`) are stdio-only too: the hosted HTTP server is anonymous and multi-tenant, and `1s_batch_config` writes a config file shared by every caller. So `GET /health` on the hosted server reports the HTTP count.
 
 Prose counts (READMEs, `package.json`, plugin/marketplace/manifest JSON) are still written by hand, but each one is listed in `tool-count-sites.json` and checked by `src/tool-count-parity.test.ts`. `server.json`'s description must not contain a count at all (validator check 4).
 
@@ -80,7 +80,7 @@ Prose counts (READMEs, `package.json`, plugin/marketplace/manifest JSON) are sti
 
 1. `register-api-tools.ts` — iterates `apiToolsFor(transport)` from `@one-source/api-mcp/tools` and wraps each one with analytics, timing and error sanitization; tracks x402 payment events. Tool descriptions come from upstream verbatim, except for two local layers: `DESCRIPTION_OVERRIDE` (currently only `1s_multi_balance_live`) and `DESCRIPTION_NOTE` (a `warnings` addendum on several chain-read tools). It also swaps in a local Zod schema for `1s_multi_balance_live`'s `tokens` (20-address max). That schema was added while upstream had no bound (the code comment cites api-mcp 5.11.0). Published api-mcp 5.21.0 has the same `{0,19}` bound itself, so the local schema is now redundant, though harmless. The description override is still live, and the parity test above will flag it once upstream's wording matches.
 2. `register-docs-tools.ts` — registers the 8 documentation tools from `@one-source/docs-mcp` plus the `1s_setup_check` and `1s_batch_config` ops tools, on both transports
-3. `register-bug-report-tool.ts` — registers `1s_report_bug`, POSTs to analytics endpoint
+3. `register-bug-report-tool.ts` — registers `1s_report_bug`, POSTs to the analytics endpoint with the caller's own API key as `Authorization: Bearer` (HTTP: the per-request key, never the server's startup key; stdio: `ONESOURCE_API_KEY`). No key means no request and a clear tool error
 
 `createMcpServer()` returns `{ server, analytics, client, toolCount }`. The server and client can be overridden via options — this is used in HTTP mode for shared singletons.
 
@@ -119,6 +119,19 @@ On startup, `cli.ts` checks the npm registry for the latest version (3s timeout,
 | `ONESOURCE_BUG_REPORT_URL` | Override the bug report POST URL for local standard-input transport only |
 | `VALKEY_URL` | HTTP mode only. When set, OAuth flow state (authState, pendingCode, CSRF cookies, rate limits) lives in a shared Valkey store instead of per-process memory, so the server runs correctly on ≥2 replicas. Unset → in-memory (single-process). On startup the server connects + PINGs; if it fails, it refuses to start (fail loud, redacted error). |
 | `VALKEY_PASSWORD` | Password for an authenticated Valkey instance (paired with `VALKEY_URL`). |
+
+Bug reporting uses explicit caller credentials in `reportAuth`. The factory
+`bugReportApiKey` and registrar `apiKey` aliases remain supported; reject
+conflicting keys and aliases beside anonymous or payment-only contexts.
+Never read the startup or API client key as a reporting fallback. Hosted
+delivery stays pinned to `https://api.onesource.io/api/bugs` with redirects
+disabled and one attempt. Classify only the exact receiver response contract.
+Unconfirmed delivery must warn against automatic retries.
+
+Keep report fetches at 30 seconds and report sockets at 35 seconds. Track
+reports separately on shared sockets. Non-report requests have independent
+10-second processing deadlines and cannot destroy a connection with an
+active report. Release tracking and cancel timers on response finish or close.
 
 **Multi-replica note:** the hosted server may run on ≥2 replicas only when the image is ≥5.9.0 **and** `VALKEY_URL` points at a live Valkey — any pod can then serve any step of the OAuth flow. Without `VALKEY_URL` the server must stay single-replica (per-process state does not cross pods). See the "OAuth Multi-Replica" phase in `testing.md` for the cross-pod verification procedure.
 

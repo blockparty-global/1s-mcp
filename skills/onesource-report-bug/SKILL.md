@@ -10,7 +10,7 @@ description: >-
 
 # OneSource Report Bug (`1s_report_bug`)
 
-`1s_report_bug` sends a structured bug report to the OneSource team (forwarded to Slack). It works out of the box — free, no authentication or payment required.
+`1s_report_bug` sends a structured bug report to the OneSource team (forwarded to Slack). It is free (no payment), but it requires an authenticated OneSource API key: the key you already use for the other tools is sent to the bug report service, and a connection with no API key (for example x402 or MPP payment only) cannot submit reports. In that case the tool says so and points to https://github.com/blockparty-global/1s-mcp/issues — tell the user instead of retrying.
 
 ## When to Use
 

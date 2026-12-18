@@ -247,6 +247,19 @@ export interface RegisterApiToolsOptions {
   authMethod?: 'api_key' | 'x402' | 'mpp' | 'none';
   /** Payer wallet address (x402 or MPP) — hashed to wallet_id for analytics. */
   x402Address?: string;
+  requestSignal?: AbortSignal;
+}
+
+export function requestScopedFetch(signal: AbortSignal, fetchImpl: typeof globalThis.fetch = globalThis.fetch): typeof globalThis.fetch {
+  return async (input, init) => {
+    signal.throwIfAborted();
+    const inputSignal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+    const combinedSignal = inputSignal ? AbortSignal.any([signal, inputSignal]) : signal;
+    combinedSignal.throwIfAborted();
+    const response = await fetchImpl(input, { ...init, signal: combinedSignal });
+    combinedSignal.throwIfAborted();
+    return response;
+  };
 }
 
 /** API tools backed by process-wide wallet state and therefore unavailable over HTTP. */
@@ -317,6 +330,7 @@ export function registerApiTools(
         annotations: meta?.annotations ?? RO,
       },
       async (input, extra) => {
+        const requestSignal = opts.requestSignal ?? extra.signal;
         const start = performance.now();
         const inputRecord = input as Record<string, unknown>;
         const inputKeys = Object.keys(inputRecord);
@@ -346,7 +360,9 @@ export function registerApiTools(
         };
 
         try {
+          requestSignal.throwIfAborted();
           let text = await tool.handler(inputRecord, toolClient);
+          requestSignal.throwIfAborted();
           const durationMs = Math.round(performance.now() - start);
 
           // When the account lacks an active API key subscription (403) and the
@@ -386,7 +402,11 @@ export function registerApiTools(
           };
         } catch (err: unknown) {
           const durationMs = Math.round(performance.now() - start);
-          const message = err instanceof Error ? err.message : String(err);
+          const message = requestSignal.aborted
+            ? requestSignal.reason instanceof DOMException && requestSignal.reason.name === 'TimeoutError'
+              ? 'Request processing timed out'
+              : 'Request cancelled'
+            : err instanceof Error ? err.message : String(err);
 
           analytics.trackTool({
             type: 'tool_call',

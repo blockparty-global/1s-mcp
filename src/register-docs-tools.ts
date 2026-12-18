@@ -291,6 +291,17 @@ export const OPS_TOOL_NAMES = Object.freeze(['1s_setup_check', '1s_batch_config'
  */
 export const DOCS_TOOL_COUNT = DOCS_TOOL_NAMES.length + OPS_TOOL_NAMES.length;
 
+/**
+ * Tools registerDocsTools() registers for a transport. The operational tools
+ * are stdio-only: 1s_batch_config writes and deletes a config file shared by
+ * every caller of the process, and 1s_setup_check reports the server's own
+ * payment and wallet configuration. Over HTTP the process is multi-tenant and
+ * anonymous callers can reach it, so neither belongs there.
+ */
+export function docsToolCountFor(transport?: 'stdio' | 'http'): number {
+  return transport === 'http' ? DOCS_TOOL_NAMES.length : DOCS_TOOL_COUNT;
+}
+
 export interface RegisterDocsToolsOptions {
   server: McpServer;
   analytics: Analytics;
@@ -323,6 +334,10 @@ export function registerDocsTools(opts: RegisterDocsToolsOptions): number {
     );
     count++;
   }
+
+  // Operational tools: stdio only (see docsToolCountFor). The hosted HTTP
+  // server is anonymous and multi-tenant, so it must not expose them.
+  if (transport === 'http') return count;
 
   const authMethod = opts.authMethod;
   const x402Address = opts.x402Address;
@@ -535,7 +550,7 @@ export function registerDocsTools(opts: RegisterDocsToolsOptions): number {
         const msg = err instanceof Error ? err.message : String(err);
         parts.push(`- **Backend:** ⚠️ unreachable — ${msg} (${baseUrl})`);
       }
-      parts.push('- **Bug reporting:** enabled — call `1s_report_bug` to report issues to the OneSource team.');
+      parts.push('- **Bug reporting:** enabled for API-key callers — call `1s_report_bug` to report issues to the OneSource team (requires a OneSource API key).');
       parts.push('- **Key not reaching the server?** A key set in your shell profile is inherited by the MCP process even when it isn\'t in your MCP config. Check with `echo $ONESOURCE_API_KEY` / `$X402_PRIVATE_KEY` / `$MPP_PRIVATE_KEY` (PowerShell: `$env:NAME`).');
 
       return parts.join('\n');

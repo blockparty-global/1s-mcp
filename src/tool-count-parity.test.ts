@@ -12,6 +12,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { actualToolCounts } from './tool-count-actual.js';
+import { createMcpServer, expectedToolCount } from './create-server.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
@@ -24,6 +25,30 @@ interface Site {
 }
 
 const manifest: Site[] = JSON.parse(readFileSync(MANIFEST_PATH, 'utf8'));
+
+describe('hosted registration counts', () => {
+  it('registers four fewer tools and matches both predicted counts', async () => {
+    const local = createMcpServer();
+    const hosted = createMcpServer({ transport: 'http' });
+    try {
+      expect(local.toolCount - hosted.toolCount).toBe(4);
+      expect(local.toolCount).toBe(expectedToolCount('stdio'));
+      expect(hosted.toolCount).toBe(expectedToolCount('http'));
+      const localNames = Object.keys((local.server as unknown as { _registeredTools: object })._registeredTools);
+      const hostedNames = Object.keys((hosted.server as unknown as { _registeredTools: object })._registeredTools);
+      expect(localNames.length).toBe(local.toolCount);
+      expect(hostedNames.length).toBe(hosted.toolCount);
+      for (const name of ['1s_payment_mode', '1s_refund', '1s_setup_check', '1s_batch_config']) {
+        expect(localNames).toContain(name);
+        expect(hostedNames).not.toContain(name);
+      }
+    } finally {
+      local.analytics.stop();
+      hosted.analytics.stop();
+      await Promise.all([local.server.close(), hosted.server.close()]);
+    }
+  });
+});
 
 describe('tool-count-sites.json manifest is well-formed', () => {
   it('is non-empty', () => {

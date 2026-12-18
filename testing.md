@@ -137,7 +137,7 @@ Blocked by same 402. Not attempted.
 
 ### Phase 5 — Bug Reporting
 
-`1s_report_bug` is free (no auth required). Blocked intentionally — per MCP server instructions, 402 auth errors must not be auto-reported.
+`1s_report_bug` is free (no payment) but requires an API key. Blocked intentionally — per MCP server instructions, 402 auth errors must not be auto-reported.
 
 ### Phases 6–11 — Manual Only
 

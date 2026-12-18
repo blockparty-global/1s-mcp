@@ -70,13 +70,21 @@ let fixtureDirectory: string;
 let preload: string;
 let fixtureEnv: NodeJS.ProcessEnv;
 const gatewayRequests: { authorization: string | undefined; body: Record<string, unknown> }[] = [];
-const observations: { id?: number; timeout?: number; url?: string; event: string; localPort?: number }[] = [];
+const apiRequests: { closed: boolean; release: () => void }[] = [];
+const apiTelemetry: { tool: string; success: boolean; error_category?: string }[] = [];
+const apiUpstream = createHttpServer((_req, res) => {
+  const state = { closed: false, release: () => res.end('{"data":{"chain_id":1}}') };
+  res.once('close', () => { state.closed = true; });
+  apiRequests.push(state);
+});
+const observations: { id?: number; timeout?: number; url?: string; event: string; localPort?: number; at?: number }[] = [];
 const gateway = createHttpServer(async (req, res) => {
   let raw = '';
   for await (const chunk of req) raw += chunk.toString();
   const body = JSON.parse(raw) as Record<string, unknown>;
   gatewayRequests.push({ authorization: req.headers.authorization, body });
   if (body.description === 'A test report delayed by eleven seconds.') await new Promise((resolve) => setTimeout(resolve, 11_000));
+  if (body.description === 'A test report delayed by three seconds.') await new Promise((resolve) => setTimeout(resolve, 3_000));
   res.writeHead(200, { 'Content-Type': 'application/json' });
   res.end(JSON.stringify({ status: 'received' }));
 });
@@ -120,11 +128,13 @@ beforeAll(async () => {
   }
   port = await freePort();
   await new Promise<void>((resolve) => gateway.listen(0, '127.0.0.1', resolve));
+  await new Promise<void>((resolve) => apiUpstream.listen(0, '127.0.0.1', resolve));
   fixtureDirectory = mkdtempSync(join(tmpdir(), 'onesource-report-http-'));
   preload = join(fixtureDirectory, 'fixture.mjs');
   const transportModule = new URL('../node_modules/@modelcontextprotocol/sdk/dist/esm/server/streamableHttp.js', import.meta.url).href;
   writeFileSync(preload, `
 import { StreamableHTTPServerTransport } from ${JSON.stringify(transportModule)};
+import { createAnalytics } from ${JSON.stringify(new URL('../dist/analytics.js', import.meta.url).href)};
 import { register } from 'node:module';
 if (process.env.REPORT_TEST_PAYMENT_METHOD) {
   const replacement = 'export function setupPayments(){return {enabled:true,authMethod:' + JSON.stringify(process.env.REPORT_TEST_PAYMENT_METHOD) + ',fetch:globalThis.fetch};} export async function closePaymentSession(){}';
@@ -133,11 +143,23 @@ if (process.env.REPORT_TEST_PAYMENT_METHOD) {
   register('data:text/javascript,' + encodeURIComponent(loader), import.meta.url);
 }
 const observe = (data) => process.stderr.write('test-observation:' + JSON.stringify(data) + '\\n');
+Object.getPrototypeOf(createAnalytics()).trackTool = (event) => observe({ event: 'api-telemetry', ...event });
 const originalHandleRequest = StreamableHTTPServerTransport.prototype.handleRequest;
 StreamableHTTPServerTransport.prototype.handleRequest = function(req, res, body) {
-  observe({ event: 'request', id: body?.id, timeout: req.socket.timeout, localPort: req.socket.remotePort });
-  res.once('finish', () => setImmediate(() => observe({ event: 'finish', id: body?.id, timeout: req.socket.timeout })));
+  observe({ event: 'request', id: body?.id, timeout: req.socket.timeout, localPort: req.socket.remotePort, at: Date.now() });
+  const originalEnd = res.end;
+  res.end = function(...args) {
+    observe({ event: 'end', id: body?.id, timeout: req.socket.timeout, at: Date.now() });
+    return originalEnd.apply(this, args);
+  };
+  res.once('finish', () => setImmediate(() => observe({ event: 'finish', id: body?.id, timeout: req.socket.timeout, at: Date.now() })));
   res.once('socket', () => setImmediate(() => observe({ event: 'assigned', id: body?.id, timeout: req.socket.timeout })));
+  if (body?.method === 'tools/list' && body?.params?.testProcessingMs) {
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => resolve(originalHandleRequest.call(this, req, res, body)), body.params.testProcessingMs);
+      res.once('close', () => { clearTimeout(timer); observe({ event: 'cancelled', id: body.id, at: Date.now() }); resolve(); });
+    });
+  }
   return originalHandleRequest.call(this, req, res, body);
 };
 const originalFetch = globalThis.fetch;
@@ -147,11 +169,12 @@ globalThis.fetch = (url, options) => {
     observe({ event: 'fetch', url: String(url) });
     return originalFetch(${JSON.stringify(`http://127.0.0.1:${(gateway.address() as AddressInfo).port}/api/bugs`)}, options);
   }
+  if (String(url).startsWith(${JSON.stringify(`http://127.0.0.1:${(apiUpstream.address() as AddressInfo).port}/api/`)})) return originalFetch(url, options);
   throw new Error('Unexpected network request in HTTP fixture');
 };
 `);
 
-  const env: NodeJS.ProcessEnv = { ...process.env, PORT: String(port), ONESOURCE_ANALYTICS: 'false', ONESOURCE_API_KEY: 'startup-fallback-key', ONESOURCE_BUG_REPORT_URL: 'https://untrusted.invalid/bugs', ONESOURCE_JWT_SECRET: fixtureSecret };
+  const env: NodeJS.ProcessEnv = { ...process.env, PORT: String(port), ONESOURCE_ANALYTICS: 'false', ONESOURCE_API_KEY: 'startup-fallback-key', ONESOURCE_BUG_REPORT_URL: 'https://untrusted.invalid/bugs', ONESOURCE_JWT_SECRET: fixtureSecret, ONESOURCE_BASE_URL: `http://127.0.0.1:${(apiUpstream.address() as AddressInfo).port}` };
   delete env.VALKEY_URL;
   delete env.VALKEY_PASSWORD;
   delete env.NODE_OPTIONS;
@@ -169,7 +192,11 @@ globalThis.fetch = (url, options) => {
     const lines = observationBuffer.split('\n');
     observationBuffer = lines.pop() ?? '';
     for (const line of lines) {
-      if (line.startsWith('test-observation:')) observations.push(JSON.parse(line.slice('test-observation:'.length)));
+      if (line.startsWith('test-observation:')) {
+        const event = JSON.parse(line.slice('test-observation:'.length));
+        observations.push(event);
+        if (event.event === 'api-telemetry') apiTelemetry.push(event);
+      }
     }
   });
 
@@ -188,7 +215,9 @@ globalThis.fetch = (url, options) => {
 afterAll(async () => {
   server?.kill();
   gateway.closeAllConnections();
+  apiUpstream.closeAllConnections();
   await new Promise<void>((resolve) => gateway.close(() => resolve()));
+  await new Promise<void>((resolve) => apiUpstream.close(() => resolve()));
   if (fixtureDirectory) rmSync(fixtureDirectory, { recursive: true, force: true });
 });
 
@@ -269,7 +298,7 @@ describe('HTTP report credentials and deadlines', () => {
     const before = gatewayRequests.length;
     const payload = rpcPayload(await (await post(port, JSON.stringify(reportMessage(101)))).text());
     expect(payload.result.isError).toBe(true);
-    expect(payload.result.content[0].text).toBe('Send your OneSource API key in the X-Api-Key header to report bugs.');
+    expect(payload.result.content[0].text).toContain('Send your OneSource API key in the X-Api-Key header to report bugs.');
     expect(gatewayRequests).toHaveLength(before);
     const docs = rpcPayload(await (await post(port, JSON.stringify({ jsonrpc: '2.0', id: 102, method: 'tools/call', params: { name: '1s_search_docs', arguments: { query: 'authentication' } } }))).text());
     expect(docs.result.isError).not.toBe(true);
@@ -307,6 +336,17 @@ describe('HTTP report credentials and deadlines', () => {
       agent.destroy();
     }
   }, 20_000);
+
+  it('gives a report-containing batch the report deadline', async () => {
+    const response = await post(port, JSON.stringify([
+      { jsonrpc: '2.0', id: 150, method: 'tools/list' },
+      reportMessage(151, 'A test report delayed by eleven seconds.'),
+    ]), { 'X-Api-Key': 'synthetic-batch-key' });
+    const body = await response.text();
+    expect(response.status).toBe(200);
+    expect(body).toContain('Bug report sent to the OneSource team.');
+    expect(observations.filter((entry) => entry.event === 'request').at(-1)?.timeout).toBe(35_000);
+  }, 15_000);
 });
 
 
@@ -329,7 +369,13 @@ describe('pipelined report deadlines', () => {
       let raw = '';
       socket.setTimeout(18_000, () => socket.destroy(new Error('Pipelined HTTP fixture exceeded its deadline')));
       socket.on('connect', () => socket.write(requests));
-      socket.on('data', (chunk) => { raw += chunk.toString(); });
+      socket.on('data', (chunk) => {
+        raw += chunk.toString();
+        if (Array.from(raw.matchAll(/data: ([^\r\n]+)/g)).length === 2) {
+          socket.destroy();
+          resolve(raw);
+        }
+      });
       socket.on('error', reject);
       socket.on('close', () => resolve(raw));
     });
@@ -341,6 +387,84 @@ describe('pipelined report deadlines', () => {
     }
     expect(observations.find((entry) => entry.event === 'assigned' && entry.id === 141)?.timeout).toBe(35_000);
   }, 20_000);
+
+  it.each([
+    [true, true, false], [false, true, false], [true, false, false], [false, false, false],
+    [true, true, true], [false, true, true],
+  ])('enforces processing deadlines with report first=%s, report finishing last=%s, and real API callback=%s', async (reportFirst, reportLast, realApi) => {
+    const reportId = 200 + Number(reportFirst) * 10 + Number(reportLast) * 2 + Number(realApi) * 100;
+    const otherId = reportId + 1;
+    const report = reportMessage(reportId, reportLast ? 'A test report delayed by eleven seconds.' : 'A test report delayed by three seconds.');
+    const ordinary = realApi
+      ? { jsonrpc: '2.0', id: otherId, method: 'tools/call', params: { name: '1s_network_info', arguments: { network: 'ethereum' } } }
+      : { jsonrpc: '2.0', id: otherId, method: 'tools/list', params: { testProcessingMs: 12_000 } };
+    const upstreamBefore = apiRequests.length;
+    const telemetryBefore = apiTelemetry.length;
+    const messages = reportFirst ? [report, ordinary] : [ordinary, report];
+    const raw = messages.map((message) => {
+      const body = JSON.stringify(message);
+      return ['POST /mcp HTTP/1.1', `Host: 127.0.0.1:${port}`, 'Content-Type: application/json',
+        'Accept: application/json, text/event-stream', 'X-Api-Key: synthetic-deadline-key',
+        `Content-Length: ${Buffer.byteLength(body)}`, 'Connection: keep-alive', '', body].join('\r\n');
+    }).join('');
+    await new Promise<void>((resolve, reject) => {
+      const socket = connect({ host: '127.0.0.1', port });
+      let response = '';
+      const deadline = setTimeout(() => { socket.destroy(); reject(new Error('Mixed request fixture exceeded 15 seconds')); }, 15_000);
+      socket.on('connect', () => socket.write(raw));
+      socket.on('data', (chunk) => {
+        response += chunk.toString();
+        const ordinaryCompleted = realApi ? Array.from(response.matchAll(/HTTP\/1.1 /g)).length === 2 : response.includes('"Request processing timed out"');
+        if (ordinaryCompleted && response.includes(`"id":${reportId}`) && response.includes('Bug report sent to the OneSource team.')) {
+          clearTimeout(deadline);
+          socket.destroy();
+          resolve();
+        }
+      });
+      socket.on('error', (error) => { clearTimeout(deadline); reject(error); });
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const requestObservation = observations.find((entry) => entry.event === 'request' && entry.id === otherId);
+    const processingEnd = observations.find((entry) => entry.event === 'end' && entry.id === otherId);
+    expect(processingEnd!.at! - requestObservation!.at!).toBeGreaterThanOrEqual(9_500);
+    expect(processingEnd!.at! - requestObservation!.at!).toBeLessThan(10_800);
+    if (reportLast) expect(processingEnd?.timeout).toBe(35_000);
+    expect(observations.find((entry) => entry.event === 'finish' && entry.id === reportId)?.timeout).toBe(10_000);
+    if (realApi) {
+      expect(apiRequests.length).toBe(upstreamBefore + 1);
+      expect(apiRequests.at(-1)?.closed).toBe(true);
+      apiRequests.at(-1)?.release();
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      const events = apiTelemetry.slice(telemetryBefore).filter((event) => event.tool === '1s_network_info');
+      expect(events).toHaveLength(1);
+      expect(events[0].success).toBe(false);
+      expect(events[0].error_category).toBe('timeout');
+    } else {
+      expect(observations.some((entry) => entry.event === 'cancelled' && entry.id === otherId)).toBe(true);
+    }
+  }, 18_000);
+
+  it('releases report tracking on an early close without affecting subsequent requests', async () => {
+    const body = JSON.stringify(reportMessage(240, 'A test report delayed by eleven seconds.'));
+    const socket = connect({ host: '127.0.0.1', port });
+    await new Promise<void>((resolve, reject) => {
+      socket.once('error', reject);
+      socket.once('connect', resolve);
+    });
+    socket.write(['POST /mcp HTTP/1.1', `Host: 127.0.0.1:${port}`, 'Content-Type: application/json',
+      'Accept: application/json, text/event-stream', 'X-Api-Key: close-test-key',
+      `Content-Length: ${Buffer.byteLength(body)}`, '', body].join('\r\n'));
+    const deadline = Date.now() + 2_000;
+    while (!observations.some((entry) => entry.event === 'request' && entry.id === 240)) {
+      if (Date.now() >= deadline) throw new Error('Early-close request did not start');
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    socket.destroy();
+    const next = await post(port, JSON.stringify({ jsonrpc: '2.0', id: 241, method: 'tools/list' }));
+    expect(next.status).toBe(200);
+    await next.text();
+    expect(observations.find((entry) => entry.event === 'request' && entry.id === 241)?.timeout).toBe(10_000);
+  }, 5_000);
 });
 
 
@@ -391,7 +515,7 @@ describe('hosted payment startup and caller provenance', () => {
       const before = gatewayRequests.length;
       const report = rpcPayload(await (await post(paymentPort, JSON.stringify(reportMessage(130)))).text());
       expect(report.result.isError).toBe(true);
-      expect(report.result.content[0].text).toBe('Send your OneSource API key in the X-Api-Key header to report bugs.');
+      expect(report.result.content[0].text).toContain('Send your OneSource API key in the X-Api-Key header to report bugs.');
       expect(gatewayRequests).toHaveLength(before);
       expect(stderr).toContain('{"event":"bug_report","auth_method":"none","outcome":"authentication_required"}');
       expect(stderr).not.toContain('"event":"fetch"');

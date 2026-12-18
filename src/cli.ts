@@ -152,6 +152,7 @@ if (args.includes('--http')) {
   const { createMcpServer, VERSION, expectedToolCount } = await import('./create-server.js');
   const { createAnalytics } = await import('./analytics.js');
   const { createClientFromEnv } = await import('@one-source/api-mcp/client');
+  const { requestScopedFetch } = await import('./register-api-tools.js');
   const { handleOAuthMetadata, handleAuthorize, handleToken, resolveBearer } = await import('./oauth.js');
   const { handleConnectInit, handleConnectSubmit } = await import('./connect-page.js');
   const { InMemoryStore, ValkeyStore, redactRedisUrl, checkRateLimitInMap } = await import('./session-store.js');
@@ -326,11 +327,36 @@ if (args.includes('--http')) {
     console.error('[onesource] WARNING: TRUSTED_PROXY not set — if running behind a load balancer (EKS/ALB, Railway), set TRUSTED_PROXY=true or all users will share one rate-limit bucket');
   }
 
+  // Per-IP ceiling on POST /mcp itself. Every other route above is limited; this
+  // one used to be open, so a single client could drive unbounded work (a fresh
+  // server per request) and unbounded outbound calls. The default is generous so
+  // normal agents and shared egress IPs are not affected; MCP_RATE_LIMIT_PER_MIN
+  // tunes it. Counts live in the shared store so every replica sees them; on a
+  // store error the per-process map applies the same ceiling (a limiter outage
+  // must not take the service down).
+  const mcpRateLimitMap = new Map<string, { count: number; resetAt: number }>();
+  const parsedMcpLimit = Number.parseInt(process.env.MCP_RATE_LIMIT_PER_MIN ?? '', 10);
+  const MCP_RATE_MAX_REQ = Number.isFinite(parsedMcpLimit) && parsedMcpLimit > 0 ? parsedMcpLimit : 600;
+  async function checkMcpRate(ip: string): Promise<boolean> {
+    try {
+      const { count } = await store.incrRate(`mcp:${ip}`, RATE_LIMIT_WINDOW_MS);
+      return count <= MCP_RATE_MAX_REQ;
+    } catch (err) {
+      logRateLimiterDegraded(err instanceof Error ? err.message : String(err));
+      return checkRateLimitInMap(ip, mcpRateLimitMap, {
+        maxReq: MCP_RATE_MAX_REQ,
+        windowMs: RATE_LIMIT_WINDOW_MS,
+        maxIps: RATE_LIMIT_MAX_IPS,
+      });
+    }
+  }
+
   // Periodic cleanup — avoids O(n) scan on every request.
   setInterval(() => {
     const now = Date.now();
     for (const [k, v] of authRateLimitMap) if (v.resetAt < now) authRateLimitMap.delete(k);
     for (const [k, v] of submitRateLimitMap) if (v.resetAt < now) submitRateLimitMap.delete(k);
+    for (const [k, v] of mcpRateLimitMap) if (v.resetAt < now) mcpRateLimitMap.delete(k);
   }, RATE_LIMIT_WINDOW_MS).unref();
 
   function getClientIp(req: IncomingMessage): string {
@@ -384,7 +410,7 @@ if (args.includes('--http')) {
     }
   }
 
-  const activeSocketRequests = new WeakMap<object, number>();
+  const activeSocketRequests = new WeakMap<object, { requests: number; reports: number }>();
   const httpServer = createServer(async (req, res) => {
     const path = req.url?.split('?')[0] ?? '/';
 
@@ -561,6 +587,13 @@ if (args.includes('--http')) {
       return;
     }
 
+    // Rate limit before any parsing or per-request server construction.
+    if (!(await checkMcpRate(getClientIp(req)))) {
+      res.writeHead(429, { 'Retry-After': '60', 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', error: { code: -32000, message: 'Too many requests' }, id: null }));
+      return;
+    }
+
     // Per-request auth — Authorization: Bearer <key|jwt> or X-Api-Key.
     // JWT Bearer tokens (eyJ prefix) are resolved via resolveBearer(); raw keys
     // are forwarded directly. If a header is present but validation fails, reject
@@ -627,17 +660,48 @@ if (args.includes('--http')) {
     // no longer read the body itself. Two readers is not an option: the first one wins
     // and the other sees an exhausted stream.
     const socket = req.socket;
-    activeSocketRequests.set(socket, (activeSocketRequests.get(socket) ?? 0) + 1);
+    const socketRequests = activeSocketRequests.get(socket) ?? { requests: 0, reports: 0 };
+    socketRequests.requests++;
+    activeSocketRequests.set(socket, socketRequests);
     let socketRequestActive = true;
+    let reportCall = false;
+    let requestDeadline: ReturnType<typeof setTimeout> | undefined;
+    let requestExpired = false;
+    let cancelRequest: (() => void) | undefined;
+    const requestController = new AbortController();
+    const restoreSocketTimeout = () => {
+      if (!socket.destroyed) socket.setTimeout((activeSocketRequests.get(socket)?.reports ?? 0) > 0 ? 35_000 : 10_000);
+    };
     const releaseSocketRequest = () => {
       if (!socketRequestActive) return;
       socketRequestActive = false;
-      const remaining = (activeSocketRequests.get(socket) ?? 1) - 1;
-      if (remaining === 0) activeSocketRequests.delete(socket);
-      else activeSocketRequests.set(socket, remaining);
+      clearTimeout(requestDeadline);
+      socketRequests.requests--;
+      if (reportCall) socketRequests.reports--;
+      if (socketRequests.requests === 0) activeSocketRequests.delete(socket);
+      restoreSocketTimeout();
     };
     res.once('finish', releaseSocketRequest);
+    res.once('finish', () => setImmediate(restoreSocketTimeout));
     res.once('close', releaseSocketRequest);
+    res.once('close', () => requestController.abort(new DOMException('Request closed', 'AbortError')));
+    res.once('socket', restoreSocketTimeout);
+    restoreSocketTimeout();
+    requestDeadline = setTimeout(() => {
+      requestExpired = true;
+      requestController.abort(new DOMException('Request processing timed out', 'TimeoutError'));
+      if (!res.writableEnded && !res.destroyed) {
+        if (!res.headersSent) {
+          res.writeHead(504, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ jsonrpc: '2.0', error: { code: -32000, message: 'Request processing timed out' }, id: null }));
+        } else {
+          res.end();
+        }
+      }
+      cancelRequest?.();
+      releaseSocketRequest();
+    }, 10_000);
+    requestDeadline.unref();
 
     let parsedBody: unknown;
     try {
@@ -665,13 +729,21 @@ if (args.includes('--http')) {
       }
       return;
     }
+    if (requestExpired || !socketRequestActive) return;
+    reportCall = isReportCall(parsedBody);
+    if (reportCall) {
+      clearTimeout(requestDeadline);
+      socketRequests.reports++;
+    }
+    socket.setTimeout(socketRequests.reports > 0 ? 35_000 : 10_000);
 
     // Always create a fresh client per request — avoids concurrent mutation of a shared
     // client's onHttpEvent handler when multiple unauthenticated requests overlap.
     const requestAuthMethod: 'api_key' | 'x402' | 'mpp' | 'none' = requestApiKey ? 'api_key' : authMethod;
-    const requestClient = requestApiKey
-      ? createClientFromEnv({ apiKey: requestApiKey })
-      : createClientFromEnv({ fetch: x402Fetch, apiKey });
+    const requestClient = createClientFromEnv({
+      apiKey: requestApiKey ?? apiKey,
+      fetch: requestScopedFetch(requestController.signal, requestApiKey ? globalThis.fetch : x402Fetch ?? globalThis.fetch),
+    });
     const requestInstructions = requestApiKey ? apiKeyInstructions : instructions;
 
     // Fresh server per request (SDK stateless pattern), shared singletons
@@ -683,10 +755,15 @@ if (args.includes('--http')) {
       x402Address,
       instructions: requestInstructions,
       reportAuth: { apiKey: requestApiKey, authMethod: requestApiKey ? 'api_key' : 'none' },
+      requestSignal: requestController.signal,
     });
     const httpTransport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
     });
+    cancelRequest = () => {
+      void httpTransport.close();
+      void server.close();
+    };
 
     // Register cleanup before handleRequest so it runs even if handleRequest throws
     res.on('close', () => {
@@ -694,16 +771,9 @@ if (args.includes('--http')) {
       server.close();
     });
 
-    const reportCall = isReportCall(parsedBody);
-    res.setTimeout(reportCall ? 35_000 : 10_000);
-
     try {
       await server.connect(httpTransport);
-      if (reportCall) {
-        res.once('finish', () => {
-          if (!activeSocketRequests.has(socket)) socket.setTimeout(10_000);
-        });
-      }
+      if (requestExpired || !socketRequestActive) return;
       await httpTransport.handleRequest(req, res, parsedBody);
     } catch {
       if (!res.headersSent) {
